@@ -14,6 +14,8 @@ import aiohttp
 import discord
 from discord import app_commands
 
+import ltm
+
 
 def load_env(path: Path) -> None:
     """의존성 없이 .env를 읽는다. 이미 설정된 환경변수는 덮어쓰지 않는다."""
@@ -88,6 +90,7 @@ class JsonStore:
 
 memos = JsonStore("memos.json")        # {"사용자ID": ["메모", ...]}
 channels = JsonStore("channels.json")  # {"on": [채널ID, ...]}  멘션 없이 반응할 채널
+ltm_store = ltm.LongTermMemory(DATA_DIR / "ltm.json")  # 사용자별 장기기억 (사용자가 켠 경우에만 저장)
 
 KST = datetime.timezone(datetime.timedelta(hours=9))  # 한국은 서머타임이 없어 고정 오프셋으로 충분하다.
 WEEKDAYS = "월화수목금토일"
@@ -179,6 +182,17 @@ class LLMHTTPError(Exception):
     def context_overflow(self) -> bool:
         low = self.body.lower()
         return self.status == 400 and ("context" in low or "exceed" in low)
+
+
+async def chat_once(session: aiohttp.ClientSession, system: str, user: str, max_tokens: int = 160) -> str:
+    """페르소나 없이 한 번만 묻는 호출. 장기기억 추출처럼 결정적인 작업에 쓴다 (온도 0)."""
+    payload = {"model": LLM_MODEL, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+               "max_tokens": max_tokens, "temperature": 0.0, "stream": False}
+    async with session.post(LLM_URL, json=payload, timeout=aiohttp.ClientTimeout(total=60)) as r:
+        if r.status >= 400:
+            raise LLMHTTPError(r.status, await r.text())
+        data = await r.json()
+    return (data["choices"][0]["message"].get("content") or "").strip()
 
 
 def truncate_input(text: str) -> str:
@@ -273,6 +287,7 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.http_session: aiohttp.ClientSession | None = None
         self.started = time.monotonic()
+        self._tasks: set = set()  # 뒤에서 도는 작업(장기기억 저장)이 중간에 사라지지 않게 붙잡아 둔다
         self.register_commands()
 
     def register_commands(self) -> None:
@@ -371,6 +386,43 @@ class Bot(discord.Client):
 
         tree.add_command(chan)
 
+        lt = app_commands.Group(name="장기기억", description="마리가 나에 대해 자동으로 기억하는 것 (내가 켠 경우에만)")
+
+        @lt.command(name="켜기", description="내가 직접 말한 취향 같은 사실을 마리가 기억하게 합니다")
+        async def lt_on(interaction: discord.Interaction) -> None:
+            ltm_store.set_enabled(interaction.user.id, True)
+            await interaction.response.send_message(
+                f"이제부터 선생님이 직접 말씀해 주신 취미나 취향 같은 사실을 최대 {ltm.MAX_FACTS}개까지 기억해 둘게요. "
+                "건강, 연락처, 주소처럼 민감한 이야기는 저장하지 않으려고 해요. "
+                "/장기기억 보기로 확인하고, 삭제나 끄기로 언제든 지울 수 있어요.", ephemeral=True)
+
+        @lt.command(name="끄기", description="더 이상 저장하지 않고, 저장된 기억도 쓰지 않습니다")
+        async def lt_off(interaction: discord.Interaction) -> None:
+            ltm_store.set_enabled(interaction.user.id, False)
+            await interaction.response.send_message(
+                "장기기억을 껐어요. 저장된 내용은 남아 있고, 지우려면 /장기기억 삭제나 전체삭제를 쓰세요.", ephemeral=True)
+
+        @lt.command(name="보기", description="마리가 나에 대해 기억하는 것을 봅니다")
+        async def lt_list(interaction: discord.Interaction) -> None:
+            uid = interaction.user.id
+            facts = ltm_store.facts(uid)
+            state = "켜짐" if ltm_store.enabled(uid) else "꺼짐"
+            body = "\n".join(f"{i}. {f['text']}  ({f['at']})" for i, f in enumerate(facts, 1)) or "아직 기억한 게 없어요."
+            await interaction.response.send_message(f"장기기억: {state}\n{body}", ephemeral=True)
+
+        @lt.command(name="삭제", description="기억 하나를 지웁니다")
+        @app_commands.describe(번호="/장기기억 보기에 나온 번호")
+        async def lt_del(interaction: discord.Interaction, 번호: int) -> None:
+            removed = ltm_store.delete(interaction.user.id, 번호)
+            await interaction.response.send_message(f"지웠어요: {removed}" if removed else "그 번호의 기억이 없어요.", ephemeral=True)
+
+        @lt.command(name="전체삭제", description="마리가 기억하는 나에 대한 내용을 모두 지웁니다")
+        async def lt_clear(interaction: discord.Interaction) -> None:
+            n = ltm_store.clear(interaction.user.id)
+            await interaction.response.send_message(f"{n}개를 모두 지웠어요.", ephemeral=True)
+
+        tree.add_command(lt)
+
     async def status_lines(self, channel_id: int | None) -> list[str]:
         base = LLM_URL.split("/v1/")[0]
         up = int(time.monotonic() - self.started)
@@ -436,6 +488,22 @@ class Bot(discord.Client):
             return True
         return await self.is_reply_to_me(m)
 
+    def memory_context(self, user_id: int, name: str) -> str:
+        """수동 메모와 장기기억을 합친 참고 정보. 현재 말하는 사람의 것만 쓴다."""
+        parts = [memo_context(user_id, name), ltm_store.context(user_id, name, sanitize_text, sanitize_name)]
+        return "\n\n".join(p for p in parts if p)
+
+    async def remember_facts(self, user_id: int, text: str) -> None:
+        """답장을 보낸 뒤 뒤에서 조용히 실행한다. 실패해도 대화에는 영향이 없다."""
+        try:
+            async def once(system: str, user: str, max_tokens: int) -> str:
+                return await chat_once(self.http_session, system, user, max_tokens)
+            added = await ltm_store.remember(once, user_id, sanitize_text(text))
+            if added:
+                log.info("장기기억 저장 user=%s %d개", user_id, len(added))
+        except Exception as e:  # noqa: BLE001
+            log.warning("장기기억 저장 실패: %r", e)
+
     async def on_message(self, m: discord.Message) -> None:
         if not await self.should_reply(m):
             return
@@ -449,7 +517,7 @@ class Bot(discord.Client):
             async with m.channel.typing():
                 reply, error = await generate(
                     self.http_session, m.channel.id, {"role": "user", "content": user_turn},
-                    system_extra=memo_context(m.author.id, m.author.display_name))
+                    system_extra=self.memory_context(m.author.id, m.author.display_name))
             if error:
                 await m.reply(error, mention_author=False)
                 return
@@ -459,6 +527,10 @@ class Bot(discord.Client):
             history[m.channel.id].append({"role": "assistant", "content": reply})
 
         await self.send_reply(m, reply)
+        if ltm_store.enabled(m.author.id):  # 답장을 보낸 뒤에 저장하므로 응답 속도에는 영향이 없다
+            task = asyncio.create_task(self.remember_facts(m.author.id, text))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def send_reply(self, m: discord.Message, reply: str) -> None:
         none = discord.AllowedMentions.none()  # 모델이 @everyone 등을 만들어도 핑이 가지 않게
