@@ -1,0 +1,11 @@
+# 비밀·개인정보
+.env
+data/
+# 페르소나와 시험 자료는 별도 저장소에서 관리
+persona*.md
+redteam/
+# 실행 환경·로그
+.venv/
+__pycache__/
+*.log
+*.tmp
