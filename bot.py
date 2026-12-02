@@ -14,6 +14,7 @@ import aiohttp
 import discord
 from discord import app_commands
 
+import blocks
 import ltm
 
 
@@ -91,6 +92,8 @@ class JsonStore:
 memos = JsonStore("memos.json")        # {"사용자ID": ["메모", ...]}
 channels = JsonStore("channels.json")  # {"on": [채널ID, ...]}  멘션 없이 반응할 채널
 ltm_store = ltm.LongTermMemory(DATA_DIR / "ltm.json")  # 사용자별 장기기억 (사용자가 켠 경우에만 저장)
+convlog = blocks.ConversationLog(DATA_DIR / "convlog.json")  # 장기기억을 켠 사용자의 대화 날짜·횟수 (내용은 저장하지 않음)
+DAILY_POOL_FILE = os.environ.get("DAILY_POOL_FILE", "")  # 캐릭터의 오늘 일과 후보(JSON). 비워 두면 일과 블록을 쓰지 않는다.
 
 KST = datetime.timezone(datetime.timedelta(hours=9))  # 한국은 서머타임이 없어 고정 오프셋으로 충분하다.
 WEEKDAYS = "월화수목금토일"
@@ -391,6 +394,7 @@ class Bot(discord.Client):
         @lt.command(name="켜기", description="내가 직접 말한 취향 같은 사실을 마리가 기억하게 합니다")
         async def lt_on(interaction: discord.Interaction) -> None:
             ltm_store.set_enabled(interaction.user.id, True)
+            convlog.start(interaction.user.id)  # 대화 기록은 켠 날부터 남긴다
             await interaction.response.send_message(
                 f"이제부터 선생님이 직접 말씀해 주신 취미나 취향 같은 사실을 최대 {ltm.MAX_FACTS}개까지 기억해 둘게요. "
                 "건강, 연락처, 주소처럼 민감한 이야기는 저장하지 않으려고 해요. "
@@ -408,7 +412,8 @@ class Bot(discord.Client):
             facts = ltm_store.facts(uid)
             state = "켜짐" if ltm_store.enabled(uid) else "꺼짐"
             body = "\n".join(f"{i}. {f['text']}  ({f['at']})" for i, f in enumerate(facts, 1)) or "아직 기억한 게 없어요."
-            await interaction.response.send_message(f"장기기억: {state}\n{body}", ephemeral=True)
+            await interaction.response.send_message(
+                f"장기기억: {state} (대화 날짜 기록 {convlog.span(uid)}일치)\n{body}", ephemeral=True)
 
         @lt.command(name="삭제", description="기억 하나를 지웁니다")
         @app_commands.describe(번호="/장기기억 보기에 나온 번호")
@@ -419,7 +424,8 @@ class Bot(discord.Client):
         @lt.command(name="전체삭제", description="마리가 기억하는 나에 대한 내용을 모두 지웁니다")
         async def lt_clear(interaction: discord.Interaction) -> None:
             n = ltm_store.clear(interaction.user.id)
-            await interaction.response.send_message(f"{n}개를 모두 지웠어요.", ephemeral=True)
+            convlog.clear(interaction.user.id)  # 대화 날짜 기록도 함께 지운다
+            await interaction.response.send_message(f"{n}개와 대화 날짜 기록을 모두 지웠어요.", ephemeral=True)
 
         tree.add_command(lt)
 
@@ -490,7 +496,10 @@ class Bot(discord.Client):
 
     def memory_context(self, user_id: int, name: str) -> str:
         """수동 메모와 장기기억을 합친 참고 정보. 현재 말하는 사람의 것만 쓴다."""
-        parts = [memo_context(user_id, name), ltm_store.context(user_id, name, sanitize_text, sanitize_name)]
+        parts = [blocks.daily_block(DAILY_POOL_FILE)]  # 모든 사용자에게 같은 '오늘 일과'
+        if ltm_store.enabled(user_id):  # 대화 기록은 장기기억을 켠 사용자에게만 있다
+            parts.append(convlog.block(user_id, name, ltm_store.facts(user_id), sanitize_name=sanitize_name))
+        parts += [memo_context(user_id, name), ltm_store.context(user_id, name, sanitize_text, sanitize_name)]
         return "\n\n".join(p for p in parts if p)
 
     async def remember_facts(self, user_id: int, text: str) -> None:
@@ -528,6 +537,7 @@ class Bot(discord.Client):
 
         await self.send_reply(m, reply)
         if ltm_store.enabled(m.author.id):  # 답장을 보낸 뒤에 저장하므로 응답 속도에는 영향이 없다
+            convlog.record(m.author.id)  # 응답을 만든 뒤에 남기므로 이번 메시지는 '오늘 처음'으로 계산된다
             task = asyncio.create_task(self.remember_facts(m.author.id, text))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
